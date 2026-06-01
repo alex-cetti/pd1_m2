@@ -104,10 +104,12 @@ Implementação própria em [functions.py](functions.py): `slic`, `classificar_s
 - **Resultado:** máscara com contornos refinados pelos limites naturais de cor.
 
 ### 4.7 Watershed
-- **Problema:** grãos tocando após morfologia e SLIC ainda compartilham região branca contínua.
-- **Distance Transform:** cada pixel recebe a distância ao fundo — pixels no centro dos grãos têm valores maiores.
-- **Marcadores via erosão:** erosão iterativa encolhe grãos até separar os que tocam — os resíduos são os marcadores do Watershed.
-- **Por que erosão e não threshold no dist.max:** o threshold relativo (0.4 * dist.max) falha quando um cluster grande eleva o dist.max, fazendo grãos individuais ficarem abaixo do threshold e desaparecerem.
+- **Algoritmo:** `cv2.watershed` com marcadores gerados por Distance Transform.
+- **`cv2.distanceTransform`:** calcula a distância de cada pixel branco ao fundo. Picos = centros dos grãos.
+- **Threshold 40 % do máximo:** separa marcadores (sure foreground) robustos a grãos de tamanhos variados.
+- **`cv2.connectedComponents`:** rotula cada blob do sure foreground como um marcador individual (um grão).
+- **Regiões desconhecidas:** área entre `sure_bg` (dilatação leve da máscara) e `sure_fg` → watershed decide o contorno.
+- **Por que não threshold relativo no dist.max:** falha quando um cluster grande eleva o máximo global, fazendo grãos individuais ficarem abaixo do threshold e desaparecerem sem marcador.
 
 ---
 
@@ -143,6 +145,11 @@ Conforme exigido pelo enunciado, as seguintes funções foram implementadas sem 
 - `_slic_initialize_clusters` — inicialização em grade
 - `_slic_distance` — distância composta (cor + espacial)
 - `classificar_superpixels` — rotula superpixels por sobreposição com máscara
+
+**Watershed** (`pipeline_v2.ipynb` — via `cv2`):
+- `cv2.distanceTransform` — distância ao fundo (marcadores)
+- `cv2.connectedComponents` — rotula cada marcador como grão individual
+- `cv2.watershed` — separação final dos grãos tocando
 
 ---
 
@@ -181,8 +188,8 @@ Imagens com iluminação diferente (imagem 3 do dataset) apresentam pior resulta
 | Morfologia matemática | ✅ | Abertura + Erosão from scratch |
 | Segmentação com superpixels (SLIC) | ✅ | SLIC from scratch + classificação |
 | Watershed com marcadores superpixel | ✅ | Separação de grãos tocando |
-| Avaliação IoU e Dice | ⚠️ | Implementação pendente |
-| Contagem de segmentos | ⚠️ | Pendente |
+| Avaliação IoU e Dice | ✅ | `pipeline_v2.ipynb` célula 6 |
+| Contagem de segmentos | ✅ | `pipeline_v2.ipynb` célula 6 |
 | From scratch (morfologia e segmentação) | ✅ | Sem uso de cv2.morphology ou skimage.slic |
 | Sem Deep Learning | ✅ | Apenas técnicas clássicas |
 
@@ -192,7 +199,8 @@ Imagens com iluminação diferente (imagem 3 do dataset) apresentam pior resulta
 
 ```
 pdi_m2/
-├── pipeline.ipynb       # pipeline principal (executar em ordem)
+├── pipeline_v2.ipynb    # pipeline principal — versão simplificada (executar em ordem)
+├── pipeline.ipynb       # versão anterior (referência)
 ├── functions.py         # todas as funções auxiliares
 │   ├── normalizar_raw_image()
 │   ├── detectar_mascara_container()

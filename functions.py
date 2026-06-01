@@ -1,4 +1,9 @@
 from main import *
+from collections import deque
+
+from Watershed_p import Watershed
+
+
 ### Pré processamento
 def gabarito(img_path, gab_path):
 
@@ -90,7 +95,7 @@ def detectar_mascara_container(img_bgr):
     if circles is not None:
         cx, cy, r = np.round(circles[0][0]).astype(int)
         # +15 para não cortar grãos próximos à borda
-        cv2.circle(mascara, (cx, cy), r + 15, 255, -1)
+        cv2.circle(mascara, (cx, cy), r + 5, 255, -1)
     else:
         # fallback: se Hough falhar, retorna máscara cheia (sem corte)
         mascara[:] = 255
@@ -576,3 +581,224 @@ def classificar_superpixels(labels, mask, threshold=0.5):
         if total > 0 and (overlap / total) > threshold:
             slic_mask[pixels_k] = 255
     return slic_mask
+
+
+### WATERSHED FROM SCRATCH
+# Referência: Soille & Vincent (1990) — doi: 10.1117/12.24211
+
+class Watershed:
+    """
+    Watershed por simulação de inundação, implementado from scratch.
+    Recebe imagem grayscale onde mínimos locais = bacias (grãos).
+    """
+    MASK = -2
+    WSHD = 0
+    INIT = -1
+    INQE = -3
+
+    def __init__(self, levels=256):
+        self.levels = levels
+
+    def _get_neighbors(self, height, width, pixel):
+        return np.mgrid[
+            max(0, pixel[0]-1):min(height, pixel[0]+2),
+            max(0, pixel[1]-1):min(width, pixel[1]+2)
+        ].reshape(2, -1).T
+
+    def apply(self, image):
+        current_label = 0
+        flag = False
+        fifo = deque()
+
+        height, width = image.shape
+        total = height * width
+        labels = np.full((height, width), self.INIT, np.int32)
+
+        reshaped_image = image.reshape(total)
+        pixels = np.mgrid[0:height, 0:width].reshape(2, -1).T
+        neighbours = np.array([self._get_neighbors(height, width, p) for p in pixels])
+        if len(neighbours.shape) == 3:
+            neighbours = neighbours.reshape(height, width, -1, 2)
+        else:
+            neighbours = neighbours.reshape(height, width)
+
+        indices = np.argsort(reshaped_image)
+        sorted_image = reshaped_image[indices]
+        sorted_pixels = pixels[indices]
+
+        levels = np.linspace(sorted_image[0], sorted_image[-1], self.levels)
+        level_indices = []
+        current_level = 0
+
+        for i in range(total):
+            if sorted_image[i] > levels[current_level]:
+                while sorted_image[i] > levels[current_level]:
+                    current_level += 1
+                level_indices.append(i)
+        level_indices.append(total)
+
+        start_index = 0
+        for stop_index in level_indices:
+            for p in sorted_pixels[start_index:stop_index]:
+                labels[p[0], p[1]] = self.MASK
+                for q in neighbours[p[0], p[1]]:
+                    if labels[q[0], q[1]] >= self.WSHD:
+                        labels[p[0], p[1]] = self.INQE
+                        fifo.append(p)
+                        break
+
+            while fifo:
+                p = fifo.popleft()
+                for q in neighbours[p[0], p[1]]:
+                    lab_p = labels[p[0], p[1]]
+                    lab_q = labels[q[0], q[1]]
+                    if lab_q > 0:
+                        if lab_p == self.INQE or (lab_p == self.WSHD and flag):
+                            labels[p[0], p[1]] = lab_q
+                        elif lab_p > 0 and lab_p != lab_q:
+                            labels[p[0], p[1]] = self.WSHD
+                            flag = False
+                    elif lab_q == self.WSHD:
+                        if lab_p == self.INQE:
+                            labels[p[0], p[1]] = self.WSHD
+                            flag = True
+                    elif lab_q == self.MASK:
+                        labels[q[0], q[1]] = self.INQE
+                        fifo.append(q)
+
+            for p in sorted_pixels[start_index:stop_index]:
+                if labels[p[0], p[1]] == self.MASK:
+                    current_label += 1
+                    fifo.append(p)
+                    labels[p[0], p[1]] = current_label
+                    while fifo:
+                        q = fifo.popleft()
+                        for r in neighbours[q[0], q[1]]:
+                            if labels[r[0], r[1]] == self.MASK:
+                                fifo.append(r)
+                                labels[r[0], r[1]] = current_label
+
+            start_index = stop_index
+
+        return labels
+
+
+def distance_transform_bfs(mask):
+    """
+    Transformada de distância via BFS com aproximação Chamfer.
+    Substitui cv2.distanceTransform.
+    Cada pixel branco recebe a distância ao pixel de fundo mais próximo.
+    """
+    h, w = mask.shape
+    dist = np.full((h, w), np.inf, dtype=np.float32)
+    queue = deque()
+
+    for y in range(h):
+        for x in range(w):
+            if mask[y, x] == 0:
+                dist[y, x] = 0.0
+                queue.append((y, x, 0.0))
+
+    # 8-vizinhança com pesos Chamfer (ortogonal=1, diagonal=√2)
+    vizinhos = [(-1,0,1.0),(1,0,1.0),(0,-1,1.0),(0,1,1.0),
+                (-1,-1,1.414),(-1,1,1.414),(1,-1,1.414),(1,1,1.414)]
+
+    while queue:
+        y, x, d = queue.popleft()
+        for dy, dx, step in vizinhos:
+            ny, nx = y+dy, x+dx
+            if 0 <= ny < h and 0 <= nx < w:
+                nd = d + step
+                if nd < dist[ny, nx]:
+                    dist[ny, nx] = nd
+                    queue.append((ny, nx, nd))
+
+    dist[dist == np.inf] = 0
+    return dist
+
+
+def connected_components_bfs(mask):
+    """
+    Rotula componentes conectados via BFS (8-vizinhança).
+    Substitui cv2.connectedComponents.
+    Retorna (n_labels, label_map).
+    """
+    h, w = mask.shape
+    labels = np.zeros((h, w), dtype=np.int32)
+    current = 0
+
+    for y in range(h):
+        for x in range(w):
+            if mask[y, x] > 0 and labels[y, x] == 0:
+                current += 1
+                queue = deque([(y, x)])
+                labels[y, x] = current
+                while queue:
+                    cy, cx = queue.popleft()
+                    for dy in range(-1, 2):
+                        for dx in range(-1, 2):
+                            if dy == 0 and dx == 0:
+                                continue
+                            ny, nx = cy+dy, cx+dx
+                            if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] > 0 and labels[ny, nx] == 0:
+                                labels[ny, nx] = current
+                                queue.append((ny, nx))
+
+    return current, labels
+
+
+def _gaussian_blur_numpy(img, ksize=5, sigma=1.0):
+    """Blur 2D separável via np.convolve (sem cv2)."""
+    pad = ksize // 2
+    ax = np.arange(-(ksize//2), ksize//2+1, dtype=np.float32)
+    k = np.exp(-ax**2 / (2*sigma**2))
+    k /= k.sum()
+
+    # passa horizontal
+    h_pad = np.pad(img, ((0,0),(pad,pad)), mode='edge')
+    h_out = np.array([np.convolve(h_pad[r], k, mode='valid') for r in range(img.shape[0])], dtype=np.float32)
+
+    # passa vertical
+    v_pad = np.pad(h_out, ((pad,pad),(0,0)), mode='edge')
+    v_out = np.array([np.convolve(v_pad[:,c], k, mode='valid') for c in range(img.shape[1])], dtype=np.float32).T
+
+    return v_out
+
+
+def aplicar_watershed(mask):
+    """
+    Pipeline completo de watershed from scratch para separação de grãos.
+
+    1. distance_transform_bfs  → distância de cada pixel ao fundo
+    2. _gaussian_blur_numpy    → suaviza picos duplos em grãos alongados
+    3. Inversão                → centros de grão viram mínimos (landscape)
+    4. Watershed.apply         → inundação from scratch
+    5. Filtra fundo            → remove labels fora da máscara
+
+    Retorna: (labels, dist_smooth)
+      labels: mapa com label único por grão (0 = fundo, >0 = grão)
+      dist_smooth: distance transform suavizado (para visualização)
+    """
+    # 1. Distance transform from scratch
+    dist = distance_transform_bfs(mask)
+
+    # 2. Suavização — reduz picos duplos em grãos alongados (arroz)
+    dist_smooth = _gaussian_blur_numpy(dist, ksize=5, sigma=1.0)
+
+    # 3. Normaliza 0–254 e inverte: centros (alta distância) = mínimos para o watershed
+    max_val = dist_smooth.max()
+    if max_val > 0:
+        d_norm = (dist_smooth / max_val * 254).astype(np.uint8)
+    else:
+        d_norm = np.zeros_like(mask, dtype=np.uint8)
+    landscape = (255 - d_norm).astype(np.uint8)
+    landscape[mask == 0] = 255  # fundo = barreira máxima (nunca inundado)
+
+    # 4. Watershed por inundação from scratch
+    ws = Watershed()
+    labels = ws.apply(landscape)
+
+    # 5. Pixels fora da máscara → label 0 (fundo)
+    labels[mask == 0] = 0
+
+    return labels, dist_smooth
