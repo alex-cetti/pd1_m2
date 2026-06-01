@@ -32,19 +32,18 @@ def normalizar_raw_image(img_raw):
     croped = img_raw[y0:y1, x0:x1]
 
     resized = cv2.resize(croped, (320, 320), interpolation=cv2.INTER_AREA)
-    gray_img = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
-    equalized_img = cv2.equalizeHist(gray_img)
-    #blurred = cv2.GaussianBlur(equalized_img, (5, 5), 0)
     
-    final_img = cv2.normalize(equalized_img, 
-                             None, 
-                             alpha=0, 
-                             beta=255, 
-                             norm_type=cv2.NORM_MINMAX, 
-                             dtype=cv2.CV_32F
-                )
-    ##bb = final_img - blurred
-    return final_img
+
+    img_hsv = cv2.cvtColor(resized, cv2.COLOR_BGR2HSV)
+
+    #mascara grao - Laranja - Range dos canais HSV
+    # mask_min_grao = np.array([5,  80,  80])   # H, S, V min
+    # mask_max_grao= np.array([25, 255, 255])  # H, S, V max
+    # mask = cv2.inRange(img_hsv, mask_min_grao, mask_max_grao)
+
+    
+
+    return img_hsv, resized
 
 
     rows, cols = shape[:2]
@@ -65,6 +64,38 @@ def normalizar_raw_image(img_raw):
     lpFilter_matrix[:, :, 1] = lpFilter
     return lpFilter_matrix
 
+
+def detectar_mascara_container(img_bgr):
+    # Canal S do HSV destaca a borda do vidro melhor que o grayscale:
+    # vidro (baixa saturação) contrasta com fundo verde e grãos laranja (alta saturação)
+    img_hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    _, s, _ = cv2.split(img_hsv)
+
+    # blur para reduzir ruído antes do Hough
+    s_blur = cv2.GaussianBlur(s, (9, 9), 2)
+
+    circles = cv2.HoughCircles(
+        s_blur,
+        cv2.HOUGH_GRADIENT,
+        dp=1,
+        minDist=200,     # só existe um container por imagem
+        param1=50,
+        param2=25,       # menor que antes — borda do vidro tem contraste moderado no canal S
+        minRadius=100,
+        maxRadius=170    # ajusta se o container for maior/menor
+    )
+
+    mascara = np.zeros(s.shape, dtype=np.uint8)
+
+    if circles is not None:
+        cx, cy, r = np.round(circles[0][0]).astype(int)
+        # +15 para não cortar grãos próximos à borda
+        cv2.circle(mascara, (cx, cy), r + 15, 255, -1)
+    else:
+        # fallback: se Hough falhar, retorna máscara cheia (sem corte)
+        mascara[:] = 255
+
+    return mascara
 
 ## FILTRAGEM DE FREQUENCIA
 
@@ -163,7 +194,7 @@ def createRF(shape, center, lpType, n,bandCenter, bandWidth ):
     return lpFilter_matrix
 
 def apply_filtro_frequencia(img, j_param):
-    print(j_param['bandWidth'])
+    
     dft = cv2.dft(img, flags = cv2.DFT_COMPLEX_OUTPUT)
     dft_shift = np.fft.fftshift(dft)
 
@@ -455,3 +486,93 @@ def fechamento(img, kernel, objeto="branco"):
     img_fechada = erosao(img_dilatada, kernel, objeto)
 
     return img_fechada
+
+
+### SLIC (Simple Linear Iterative Clustering) — implementado from scratch
+
+def _slic_initialize_clusters(image, S):
+    h, w = image.shape[:2]
+    clusters = []
+    for y in range(S // 2, h, S):
+        for x in range(S // 2, w, S):
+            color = image[y, x].astype(float) if hasattr(image[y, x], 'astype') else float(image[y, x])
+            clusters.append([float(y), float(x), color])
+    return clusters
+
+
+def _slic_distance(y, x, cluster, image, S, m):
+    yc, xc, ic = cluster
+    ds2 = (y - yc)**2 + (x - xc)**2
+    pixel = image[y, x]
+    if image.ndim == 2:
+        dc2 = (float(pixel) - float(ic))**2
+    else:
+        dc2 = np.sum((pixel.astype(float) - np.asarray(ic, dtype=float))**2)
+    # m controla o balanço entre distância de cor e distância espacial
+    return np.sqrt(dc2 + (m / S)**2 * ds2)
+
+
+def slic(image, num_superpixels, m=10, max_iter=10):
+    """
+    Segmenta a imagem em superpixels compactos e homogêneos.
+
+    image:           imagem de entrada (grayscale ou colorida)
+    num_superpixels: número aproximado de superpixels desejados
+    m:               compacidade — maior m = superpixels mais quadrados
+    max_iter:        número de iterações de refinamento
+    retorna:         mapa de labels (h x w), cada valor = id do superpixel
+    """
+    h, w = image.shape[:2]
+    S = max(1, int(np.sqrt((h * w) / num_superpixels)))
+    clusters = _slic_initialize_clusters(image, S)
+    K = len(clusters)
+
+    labels = -np.ones((h, w), dtype=np.int32)
+    distances = np.full((h, w), np.inf)
+
+    for _ in range(max_iter):
+        for k, cluster in enumerate(clusters):
+            yc, xc, _ = cluster
+            y0 = int(max(yc - S, 0));  y1 = int(min(yc + S, h))
+            x0 = int(max(xc - S, 0));  x1 = int(min(xc + S, w))
+            for y in range(y0, y1):
+                for x in range(x0, x1):
+                    d = _slic_distance(y, x, cluster, image, S, m)
+                    if d < distances[y, x]:
+                        distances[y, x] = d
+                        labels[y, x] = k
+
+        new_clusters = []
+        for k in range(K):
+            ys, xs = np.where(labels == k)
+            if len(ys) == 0:
+                new_clusters.append(clusters[k])
+                continue
+            yc, xc = np.mean(ys), np.mean(xs)
+            ic = np.mean(image[ys, xs]) if image.ndim == 2 else np.mean(image[ys, xs], axis=0)
+            new_clusters.append([yc, xc, ic])
+
+        clusters = new_clusters
+        distances.fill(np.inf)
+
+    return labels
+
+
+def classificar_superpixels(labels, mask, threshold=0.5):
+    """
+    Classifica cada superpixel como grão ou fundo pela sobreposição com a máscara morfológica.
+
+    labels:    mapa de labels do SLIC
+    mask:      máscara binária da morfologia (255 = grão)
+    threshold: fração mínima de pixels na máscara para considerar o superpixel como grão
+    retorna:   máscara binária refinada pelos contornos dos superpixels
+    """
+    K = labels.max() + 1
+    slic_mask = np.zeros_like(mask)
+    for k in range(K):
+        pixels_k = labels == k
+        total = np.sum(pixels_k)
+        overlap = np.sum((mask > 0) & pixels_k)
+        if total > 0 and (overlap / total) > threshold:
+            slic_mask[pixels_k] = 255
+    return slic_mask
